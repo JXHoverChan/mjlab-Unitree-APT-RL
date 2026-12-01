@@ -95,6 +95,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
   p.add_argument("--device", default="cuda:0")
   p.add_argument("--terrain-col", type=int, default=None)
   p.add_argument("--terrain-level", type=int, default=2)
+  p.add_argument("--align-yaw", action="store_true", help="Zero initial spawn yaw (+X) and gently stabilize heading on radial terrains.")
+  p.add_argument("--stop-on-trunc", action="store_true", help="Stop recording cleanly on truncation (e.g. tile boundary completion) before rendering any reset frame.")
   return p.parse_args(argv)
 
 
@@ -111,41 +113,33 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
   ckpt_iter = int(ckpt_meta.get("iteration", 0))
   ppo_frozen = bool(ckpt_meta.get("ppo_frozen", False))
   reward_profile = str(ckpt_meta.get("reward_profile") or ckpt_meta.get("cfg", {}).get("reward_profile") or "v098b")
+  student_arch = str(
+    ckpt_meta.get("student_arch")
+    or (ckpt_meta.get("cfg", {}).get("student_arch") if isinstance(ckpt_meta.get("cfg"), dict) else "")
+    or "v1"
+  )
   dc_raw = ckpt_meta.get("dc_motor_sat_mult")
   if dc_raw is None and isinstance(ckpt_meta.get("cfg"), dict):
     dc_raw = ckpt_meta["cfg"].get("dc_motor_sat_mult")
   dc_sat = None if dc_raw is None else float(dc_raw)
   gait_decision_steps = int(ckpt_meta.get("gait_decision_steps") or ckpt_meta.get("cfg", {}).get("gait_decision_steps") or 20)
   ckpt_posix = ckpt_path.as_posix()
-  ver_tag = (
-    "APT-RL-0.9.14"
-    if ("0.9.14" in ckpt_posix or reward_profile.startswith("v0914"))
-    else (
-      "APT-RL-0.9.13a"
-      if "0.9.13a" in ckpt_posix
-      else (
-        "APT-RL-0.9.13b"
-        if "0.9.13b" in ckpt_posix
-        else (
-          "APT-RL-0.9.13"
-          if "0.9.13" in ckpt_posix
-          else (
-            "APT-RL-0.9.12"
-            if reward_profile.startswith("v0912")
-            else (
-              "APT-RL-0.9.11"
-              if reward_profile.startswith("v0911")
-              else (
-                "APT-RL-0.9.10"
-                if reward_profile.startswith("v0910")
-                else ("APT-RL-0.9.9" if (dc_sat is not None or reward_profile != "v098b") else "APT-RL-0.9.8b")
-              )
-            )
-          )
-        )
-      )
-    )
-  )
+  ver_tag = "APT-RL-0.9.8b"
+  for cond, tag in (
+    ("0.9.14-v5" in ckpt_posix or reward_profile.startswith("v0914_v5"), "APT-RL-0.9.14-v5"),
+    ("0.9.14-v4" in ckpt_posix, "APT-RL-0.9.14-v4"),
+    ("0.9.14" in ckpt_posix or reward_profile.startswith("v0914"), "APT-RL-0.9.14"),
+    ("0.9.13a" in ckpt_posix, "APT-RL-0.9.13a"),
+    ("0.9.13b" in ckpt_posix, "APT-RL-0.9.13b"),
+    ("0.9.13" in ckpt_posix, "APT-RL-0.9.13"),
+    (reward_profile.startswith("v0912"), "APT-RL-0.9.12"),
+    (reward_profile.startswith("v0911"), "APT-RL-0.9.11"),
+    (reward_profile.startswith("v0910"), "APT-RL-0.9.10"),
+    (dc_sat is not None or reward_profile != "v098b", "APT-RL-0.9.9"),
+  ):
+    if cond:
+      ver_tag = tag
+      break
   if args.policy == "auto":
     policy_mode = "student" if (ppo_frozen or ckpt_iter >= 7000) else "teacher"
   else:
@@ -164,7 +158,13 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
       else unitree_go2_apt_rl_env_cfg(play=True, dc_motor_sat_mult=dc_sat)
     )
     runner_cls = APTRLRunner
-    runner_cfg = APTRLRunnerCfg(use_compile=False, enable_depth_noise=False, gait_decision_steps=gait_decision_steps)
+    runner_cfg = APTRLRunnerCfg(
+      use_compile=False,
+      enable_depth_noise=False,
+      gait_decision_steps=gait_decision_steps,
+      student_arch=student_arch,
+      reward_profile=reward_profile,
+    )
     adapter_cls = APTRLPlayEnvAdapter
   else:
     from src.tasks.apt_rl_lidar.config.env_cfgs import unitree_go2_apt_rl_lidar_env_cfg
@@ -189,6 +189,8 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
       use_compile=False,
       lidar_corruption=False,
       gait_decision_steps=gait_decision_steps,
+      student_arch=student_arch,
+      reward_profile=reward_profile,
       **({"lidar_cfg": sensor_cfg} if sensor_cfg is not None else {}),
     )
     adapter_cls = APTRLLidarPlayEnvAdapter
@@ -237,6 +239,10 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
   vx_sum = 0.0
   max_x_rel = 0.0
   final_x_rel = 0.0
+  max_disp_rel = 0.0
+  max_dz_rel = 0.0
+  steps_run = 0
+  stopped_on_trunc = False
 
   try:
     runner = runner_cls(env=env, cfg=runner_cfg, log_dir=ckpt_path.parent, device=args.device)
@@ -255,11 +261,22 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
       terrain.env_origins.copy_(terrain.terrain_origins[terrain.terrain_levels, terrain.terrain_types])
 
     adapter.reset()
+    robot = env.scene["robot"]
+    if args.align_yaw:
+      pose = torch.zeros((env.num_envs, 7), device=env.device)
+      pose[:, :3] = robot.data.root_link_pos_w.clone()
+      pose[:, 3] = 1.0
+      robot.write_root_link_pose_to_sim(pose)
+      env.sim.forward()
+      s_align = runner._extract_sim_state()
+      runner._curr_sim_state = s_align
+      runner.proprio_hist.copy_(runner._proprio_frame(s_align).unsqueeze(1).expand(-1, runner.cfg.history_length, -1))
+      if getattr(runner, "lidar_buffer", None) is not None:
+        runner.lidar_buffer.reset()
     step_dt = float(env.step_dt)
     n_steps = max(1, int(round(float(args.duration_s) / step_dt)))
     render_stride = max(1, int(round((1.0 / step_dt) / max(1, int(args.fps)))))
 
-    robot = env.scene["robot"]
     origin = terrain.env_origins[0] if (terrain is not None and hasattr(terrain, "env_origins")) else torch.zeros(3, device=env.device)
 
     with imageio.get_writer(
@@ -275,6 +292,8 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
         y_rel = float(pos_rel[1].item())
         max_x_rel = max(max_x_rel, x_rel)
         final_x_rel = x_rel
+        max_disp_rel = max(max_disp_rel, math.hypot(x_rel, y_rel))
+        max_dz_rel = max(max_dz_rel, float(pos_rel[2].item()))
         course_x = x_rel + (1.10 if args.scene == "paper-course" else 0.0)
 
         if args.cmd_vx_end is None:
@@ -289,16 +308,24 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
           wz_cmd = max(-0.6, min(0.6, -0.9 * y_rel - 0.8 * yaw))
           vx_cmd = 0.0 if (args.scene == "paper-course" and course_x >= 18.8) else cmd_vx_cur
           adapter.manual_cmd = [vx_cmd, 0.0, wz_cmd]
+        elif args.align_yaw:
+          vx_cmd = cmd_vx_cur
+          wz_cmd = max(-0.5, min(0.5, -0.8 * _quat_yaw(robot.data.root_link_quat_w[0])))
+          adapter.manual_cmd = [vx_cmd, 0.0, wz_cmd]
         else:
           vx_cmd = cmd_vx_cur
           adapter.manual_cmd = [vx_cmd, 0.0, 0.0]
 
         obs = adapter.get_observations()
         act = adapter.policy_fn(obs)
-        _, _, terminated, _, _ = adapter.step(act)
+        _, _, terminated, truncated, _ = adapter.step(act)
         if bool(terminated[0].item()):
           falls += 1
+        if args.stop_on_trunc and bool(truncated[0].item()):
+          stopped_on_trunc = True
+          break
 
+        steps_run += 1
         sim_s = runner._curr_sim_state
         vx_act = float(sim_s["lin_vel_b"][0, 0].item()) if sim_s is not None else 0.0
         vx_sum += vx_act
@@ -341,14 +368,17 @@ def record_rollout(args: argparse.Namespace) -> dict[str, Any]:
       "video_path": str(out_path),
       "video_filename": out_path.name,
       "video_size_mb": round(out_path.stat().st_size / (1024 * 1024), 2),
-      "duration_s": round(n_steps * step_dt, 1),
+      "duration_s": round(steps_run * step_dt, 2),
       "fps": int(args.fps),
       "frames": frames_written,
       "max_x_m": round(max_x_rel, 2),
       "final_x_m": round(final_x_rel, 2),
-      "mean_vx": round(vx_sum / max(1, n_steps), 2),
-      "bound_frac": round(bound_steps / max(1, n_steps), 3),
+      "max_disp_m": round(max_disp_rel, 2),
+      "max_dz_m": round(max_dz_rel, 2),
+      "mean_vx": round(vx_sum / max(1, steps_run), 2),
+      "bound_frac": round(bound_steps / max(1, steps_run), 3),
       "falls": falls,
+      "stopped_on_trunc": stopped_on_trunc,
       "recorded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     tmp_json = meta_path.parent / f".{meta_path.name}.{os.getpid()}.tmp.json"
