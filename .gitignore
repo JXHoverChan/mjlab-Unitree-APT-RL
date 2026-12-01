@@ -1,0 +1,21 @@
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.idea/
+.vscode/
+logs/
+wandb/
+outputs/
+artifacts/
+MUJOCO_LOG.TXT
+*.log
+*.pt
+*.pth
+*.onnx
+*.mjb
+*.mp4
+sshkey*
+*GitHub key*
